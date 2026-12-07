@@ -1,0 +1,622 @@
+use indexmap::IndexMap;
+use std::collections::{HashMap, HashSet};
+
+use crate::exporters::tekton::sanitize_dns_label;
+use crate::exporters::{yaml_key, yaml_quote, ExportOutput};
+use crate::expressions::{
+    make_expr_diagnostic, translate_inline_expressions, translate_shell_command,
+};
+use crate::ir::{EnvValue, Job, MatrixStrategy, PipelineIr, StepKind, Trigger};
+use crate::model::{ConvertOptions, Diagnostic, FeatureStatus, Platform, Severity};
+use crate::secrets::canonical_secret_name;
+
+const MAX_WITH_ITEMS: usize = 16;
+
+fn allocate_dns_name(raw: &str, fallback: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_dns_label(raw, fallback);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut counter = 2usize;
+    loop {
+        let suffix = format!("-{}", counter);
+        let max_base = 63usize.saturating_sub(suffix.len());
+        let trimmed = base[..base.len().min(max_base)].trim_end_matches('-');
+        let candidate = format!("{}{}", trimmed, suffix);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn emit_argo_env_list(
+    out: &mut String,
+    indent: usize,
+    env: &IndexMap<String, EnvValue>,
+    source: Platform,
+    diags: &mut Vec<Diagnostic>,
+    path_prefix: &str,
+    line: Option<usize>,
+) {
+    if env.is_empty() {
+        return;
+    }
+    let pad = " ".repeat(indent);
+    out.push_str(&format!("{}env:\n", pad));
+    for (k, v) in env {
+        out.push_str(&format!("{}  - name: {}\n", pad, yaml_quote(k)));
+        match v {
+            EnvValue::SecretRef(sec) => {
+                let canon = canonical_secret_name(sec);
+                out.push_str(&format!("{}    valueFrom:\n", pad));
+                out.push_str(&format!("{}      secretKeyRef:\n", pad));
+                out.push_str(&format!("{}        name: workflow-secrets\n", pad));
+                out.push_str(&format!("{}        key: {}\n", pad, yaml_quote(&canon)));
+            }
+            EnvValue::Expression(expr) | EnvValue::Literal(expr) => {
+                let tr = translate_inline_expressions(expr, source, Platform::ArgoWorkflows);
+                if tr.partial {
+                    if let Some(reason) = tr.reason {
+                        diags.push(make_expr_diagnostic(
+                            &reason,
+                            format!("{}.{}", path_prefix, k),
+                            line,
+                        ));
+                    }
+                }
+                out.push_str(&format!("{}    value: {}\n", pad, yaml_quote(&tr.value)));
+            }
+        }
+    }
+}
+
+fn expand_matrix_items(mat: &MatrixStrategy) -> (Vec<IndexMap<String, String>>, bool) {
+    let mut combos: Vec<IndexMap<String, String>> = vec![IndexMap::new()];
+    let mut truncated = false;
+    for (dim, vals) in &mat.dimensions {
+        if vals.is_empty() {
+            continue;
+        }
+        let mut next = Vec::new();
+        for base in &combos {
+            for v in vals {
+                if next.len() >= MAX_WITH_ITEMS {
+                    truncated = true;
+                    break;
+                }
+                let mut item = base.clone();
+                item.insert(dim.clone(), v.clone());
+                next.push(item);
+            }
+            if truncated {
+                break;
+            }
+        }
+        combos = next;
+    }
+    if !mat.exclude.is_empty() {
+        combos.retain(|c| {
+            !mat.exclude
+                .iter()
+                .any(|ex| ex.iter().all(|(ek, ev)| c.get(ek) == Some(ev)))
+        });
+    }
+    for inc in &mat.include {
+        if combos.len() >= MAX_WITH_ITEMS {
+            truncated = true;
+            break;
+        }
+        combos.push(inc.clone());
+    }
+    combos.retain(|c| !c.is_empty());
+    (combos, truncated)
+}
+
+fn substitute_matrix_params_argo(cmd: &str, job: &Job) -> String {
+    let Some(ref mat) = job.matrix else {
+        return cmd.to_string();
+    };
+    let mut out = cmd.to_string();
+    for dim in mat.dimensions.keys() {
+        let param_name = sanitize_dns_label(dim, "item");
+        let argo_expr = format!("{{{{inputs.parameters.{}}}}}", param_name);
+        let upper = dim.to_ascii_uppercase().replace('-', "_");
+        for pat in [
+            format!("${{{{ matrix.{} }}}}", dim),
+            format!("${{{{matrix.{}}}}}", dim),
+            format!("<< parameters.{} >>", dim),
+            format!("$({})", dim),
+            format!("${{{}}}", upper),
+        ] {
+            if out.contains(&pat) {
+                out = out.replace(&pat, &argo_expr);
+            }
+        }
+    }
+    out
+}
+
+pub fn export(ir: &PipelineIr, options: &ConvertOptions) -> ExportOutput {
+    let mut out = String::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
+
+    if options.annotate_yaml {
+        out.push_str("# Generated by ZeroLog Pipeline Converter (local-only, zero telemetry)\n");
+        out.push_str(&format!(
+            "# Source: {} -> Target: Argo Workflows (argoproj.io/v1alpha1 Workflow)\n",
+            ir.source_platform.display_name()
+        ));
+        if !ir.secrets_referenced.is_empty() {
+            let names: Vec<&str> = ir.secrets_referenced.iter().map(|s| s.as_str()).collect();
+            out.push_str(&format!(
+                "# Provision Kubernetes Secret 'workflow-secrets' containing keys: {}\n",
+                names.join(", ")
+            ));
+        }
+    }
+
+    let has_event_triggers = ir.triggers.iter().any(|t| {
+        matches!(
+            t,
+            Trigger::Push { .. }
+                | Trigger::PullRequest { .. }
+                | Trigger::Schedule { .. }
+                | Trigger::Tag { .. }
+        )
+    });
+    if has_event_triggers && ir.source_platform != Platform::ArgoWorkflows {
+        diags.push(Diagnostic {
+            code: "PL-ARGO-TRIGGERS".to_string(),
+            severity: Severity::Info,
+            status: FeatureStatus::EquivalentWithConditions,
+            feature: "triggers".to_string(),
+            source_line: Some(1),
+            source_path: "triggers".to_string(),
+            message_en: "Argo Workflow manifests execute on submission; configure Argo Events (EventSource + Sensor) for Git webhooks or wrap in a CronWorkflow for scheduled triggers.".to_string(),
+            message_de: "Argo-Workflow-Manifeste werden bei Einreichung ausgefuehrt; konfigurieren Sie Argo Events (EventSource + Sensor) fuer Git-Webhooks oder ein CronWorkflow fuer zeitgesteuerte Trigger.".to_string(),
+            manual_step_en: "Configure an Argo Events Sensor or CronWorkflow wrapping this WorkflowTemplate for automated triggers.".to_string(),
+            manual_step_de: "Konfigurieren Sie einen Argo-Events-Sensor oder ein CronWorkflow rund um dieses WorkflowTemplate fuer automatische Trigger.".to_string(),
+        });
+    }
+
+    let gen_prefix = ir
+        .name
+        .as_deref()
+        .map(|n| sanitize_dns_label(n, "converted-workflow"))
+        .unwrap_or_else(|| "converted-workflow".to_string());
+    let gen_name = format!("{}-", &gen_prefix[..gen_prefix.len().min(55)].trim_end_matches('-'));
+
+    out.push_str("apiVersion: argoproj.io/v1alpha1\n");
+    out.push_str("kind: Workflow\n");
+    out.push_str("metadata:\n");
+    out.push_str(&format!("  generateName: {}\n", yaml_quote(&gen_name)));
+    out.push_str("spec:\n");
+    out.push_str("  entrypoint: main\n");
+    out.push_str("  arguments:\n");
+    out.push_str("    parameters:\n");
+    out.push_str("      - name: branch\n");
+    out.push_str("        value: main\n");
+    out.push_str("      - name: revision\n");
+    out.push_str("        value: HEAD\n");
+    out.push_str("  templates:\n");
+
+    // Allocate unique DNS labels for DAG tasks and templates (reserve "main")
+    let mut used_names: HashSet<String> = HashSet::new();
+    used_names.insert("main".to_string());
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut approval_tpl_map: HashMap<String, (String, String)> = HashMap::new(); // job.id -> (approval_task_name, approval_tpl_name)
+
+    for job in &ir.jobs {
+        let dns = allocate_dns_name(&job.id, "task", &mut used_names);
+        if job.manual_approval || job.environment.is_some() {
+            let app_task = allocate_dns_name(&format!("{}-approval", dns), "approval", &mut used_names);
+            let app_tpl = allocate_dns_name(&format!("approve-{}", dns), "approve", &mut used_names);
+            approval_tpl_map.insert(job.id.clone(), (app_task, app_tpl));
+        }
+        id_map.insert(job.id.clone(), dns);
+    }
+
+    // 1. Main DAG template
+    out.push_str("    - name: main\n");
+    out.push_str("      dag:\n");
+    out.push_str("        tasks:\n");
+
+    for job in &ir.jobs {
+        let tname = id_map
+            .get(&job.id)
+            .cloned()
+            .unwrap_or_else(|| sanitize_dns_label(&job.id, "task"));
+        let mapped_needs: Vec<String> = job
+            .needs
+            .iter()
+            .filter_map(|n| id_map.get(n).cloned())
+            .collect();
+
+        if let Some((app_task, app_tpl)) = approval_tpl_map.get(&job.id) {
+            out.push_str(&format!("          - name: {}\n", yaml_quote(app_task)));
+            out.push_str(&format!("            template: {}\n", yaml_quote(app_tpl)));
+            if !mapped_needs.is_empty() {
+                out.push_str("            dependencies:\n");
+                for dep in &mapped_needs {
+                    out.push_str(&format!("              - {}\n", yaml_quote(dep)));
+                }
+            }
+
+            out.push_str(&format!("          - name: {}\n", yaml_quote(&tname)));
+            out.push_str(&format!("            template: {}\n", yaml_quote(&tname)));
+            out.push_str("            dependencies:\n");
+            out.push_str(&format!("              - {}\n", yaml_quote(app_task)));
+        } else {
+            out.push_str(&format!("          - name: {}\n", yaml_quote(&tname)));
+            out.push_str(&format!("            template: {}\n", yaml_quote(&tname)));
+            if !mapped_needs.is_empty() {
+                out.push_str("            dependencies:\n");
+                for dep in &mapped_needs {
+                    out.push_str(&format!("              - {}\n", yaml_quote(dep)));
+                }
+            }
+        }
+
+        // Matrix withItems
+        if let Some(ref mat) = job.matrix {
+            let (combos, truncated) = expand_matrix_items(mat);
+            if !combos.is_empty() {
+                let dims: Vec<String> = mat.dimensions.keys().cloned().collect();
+                if dims.len() == 1 && mat.include.is_empty() {
+                    let dim_name = sanitize_dns_label(&dims[0], "item");
+                    out.push_str("            arguments:\n");
+                    out.push_str("              parameters:\n");
+                    out.push_str(&format!("                - name: {}\n", yaml_quote(&dim_name)));
+                    out.push_str("                  value: \"{{item}}\"\n");
+                    out.push_str("            withItems:\n");
+                    for c in &combos {
+                        if let Some(v) = c.get(&dims[0]) {
+                            out.push_str(&format!("              - {}\n", yaml_quote(v)));
+                        }
+                    }
+                } else {
+                    out.push_str("            arguments:\n");
+                    out.push_str("              parameters:\n");
+                    for dim in &dims {
+                        let p = sanitize_dns_label(dim, "item");
+                        out.push_str(&format!("                - name: {}\n", yaml_quote(&p)));
+                        out.push_str(&format!(
+                            "                  value: \"{{{{item.{}}}}}\"\n",
+                            p
+                        ));
+                    }
+                    out.push_str("            withItems:\n");
+                    for c in &combos {
+                        let mut first = true;
+                        for (k, v) in c {
+                            let p = sanitize_dns_label(k, "item");
+                            if first {
+                                out.push_str(&format!(
+                                    "              - {}: {}\n",
+                                    yaml_key(&p),
+                                    yaml_quote(v)
+                                ));
+                                first = false;
+                            } else {
+                                out.push_str(&format!(
+                                    "                {}: {}\n",
+                                    yaml_key(&p),
+                                    yaml_quote(v)
+                                ));
+                            }
+                        }
+                    }
+                }
+                if truncated {
+                    diags.push(Diagnostic {
+                        code: "PL-FEAT-MATRIX-PARTIAL".to_string(),
+                        severity: Severity::Warning,
+                        status: FeatureStatus::Partial,
+                        feature: "matrix".to_string(),
+                        source_line: job.source_line,
+                        source_path: format!("jobs.{}.matrix", job.id),
+                        message_en: format!(
+                            "Argo 'withItems' expansion on task '{}' was capped at {} items.",
+                            tname, MAX_WITH_ITEMS
+                        ),
+                        message_de: format!(
+                            "Die Argo-'withItems'-Expansion fuer Task '{}' wurde auf {} Eintraege begrenzt.",
+                            tname, MAX_WITH_ITEMS
+                        ),
+                        manual_step_en: "Review remaining matrix combinations or switch to Argo 'withParam' for large dynamic matrices.".to_string(),
+                        manual_step_de: "Pruefen Sie die restlichen Matrix-Kombinationen oder nutzen Sie Argo 'withParam' fuer grosse dynamische Matrizen.".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Native suspend: {} approval gate templates
+    for job in &ir.jobs {
+        if let Some((_, app_tpl)) = approval_tpl_map.get(&job.id) {
+            out.push_str(&format!("    - name: {}\n", yaml_quote(app_tpl)));
+            out.push_str("      suspend: {}\n");
+        }
+    }
+
+    // 3. Per-job script templates
+    let default_image = ir
+        .default_image
+        .as_deref()
+        .unwrap_or_else(|| options.resolved_image());
+
+    for job in &ir.jobs {
+        let tname = id_map
+            .get(&job.id)
+            .cloned()
+            .unwrap_or_else(|| sanitize_dns_label(&job.id, "task"));
+        out.push_str(&format!("    - name: {}\n", yaml_quote(&tname)));
+
+        if let Some(t_min) = job.timeout_minutes {
+            out.push_str(&format!(
+                "      activeDeadlineSeconds: {}\n",
+                t_min.saturating_mul(60)
+            ));
+        }
+
+        // Inputs: matrix parameters + download artifacts
+        let matrix_params: Vec<(String, String)> = job
+            .matrix
+            .as_ref()
+            .map(|m| {
+                m.dimensions
+                    .keys()
+                    .map(|k| (k.clone(), sanitize_dns_label(k, "item")))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut in_artifacts: Vec<(String, String)> = Vec::new();
+        for dl in &job.artifacts_download {
+            let aname = sanitize_dns_label(dl.name.as_deref().unwrap_or("artifact"), "artifact");
+            let apath = dl
+                .path
+                .clone()
+                .unwrap_or_else(|| format!("/tmp/artifacts/{}", aname));
+            if !in_artifacts.iter().any(|(n, _)| n == &aname) {
+                in_artifacts.push((aname, apath));
+            }
+        }
+        for st in &job.steps {
+            if let StepKind::ArtifactDownload(dl) = &st.kind {
+                let aname =
+                    sanitize_dns_label(dl.name.as_deref().unwrap_or("artifact"), "artifact");
+                let apath = dl
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| format!("/tmp/artifacts/{}", aname));
+                if !in_artifacts.iter().any(|(n, _)| n == &aname) {
+                    in_artifacts.push((aname, apath));
+                }
+            }
+        }
+
+        if !matrix_params.is_empty() || !in_artifacts.is_empty() {
+            out.push_str("      inputs:\n");
+            if !matrix_params.is_empty() {
+                out.push_str("        parameters:\n");
+                for (_, p) in &matrix_params {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(p)));
+                }
+            }
+            if !in_artifacts.is_empty() {
+                out.push_str("        artifacts:\n");
+                for (aname, apath) in &in_artifacts {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(aname)));
+                    out.push_str(&format!("            path: {}\n", yaml_quote(apath)));
+                }
+            }
+        }
+
+        // Outputs: upload artifacts
+        let mut out_artifacts: Vec<(String, String)> = Vec::new();
+        for art in &job.artifacts_upload {
+            let aname = sanitize_dns_label(&art.name, "artifact");
+            let apath = art
+                .paths
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "/tmp/artifacts".to_string());
+            if !out_artifacts.iter().any(|(n, _)| n == &aname) {
+                out_artifacts.push((aname, apath));
+            }
+        }
+        for st in &job.steps {
+            if let StepKind::ArtifactUpload(art) = &st.kind {
+                let aname = sanitize_dns_label(&art.name, "artifact");
+                let apath = art
+                    .paths
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "/tmp/artifacts".to_string());
+                if !out_artifacts.iter().any(|(n, _)| n == &aname) {
+                    out_artifacts.push((aname, apath));
+                }
+            }
+        }
+        if !out_artifacts.is_empty() {
+            out.push_str("      outputs:\n");
+            out.push_str("        artifacts:\n");
+            for (aname, apath) in &out_artifacts {
+                out.push_str(&format!("          - name: {}\n", yaml_quote(aname)));
+                out.push_str(&format!("            path: {}\n", yaml_quote(apath)));
+            }
+        }
+
+        // Sidecars
+        let mut all_services = ir.default_services.clone();
+        for svc in &job.services {
+            if !all_services.iter().any(|s| s.name == svc.name) {
+                all_services.push(svc.clone());
+            }
+        }
+        if !all_services.is_empty() {
+            let mut used_sc: HashSet<String> = HashSet::new();
+            out.push_str("      sidecars:\n");
+            for svc in &all_services {
+                let sc_name = allocate_dns_name(&svc.name, "sidecar", &mut used_sc);
+                out.push_str(&format!("        - name: {}\n", yaml_quote(&sc_name)));
+                out.push_str(&format!("          image: {}\n", yaml_quote(&svc.image)));
+                if !svc.env.is_empty() {
+                    emit_argo_env_list(
+                        &mut out,
+                        10,
+                        &svc.env,
+                        ir.source_platform,
+                        &mut diags,
+                        &format!("jobs.{}.services.{}.env", job.id, svc.name),
+                        job.source_line,
+                    );
+                }
+            }
+        }
+
+        // Merge env across global + job + steps + matrix params
+        let mut merged_env: IndexMap<String, EnvValue> = ir.env.clone();
+        for (k, v) in &job.env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+        for (orig_dim, param_name) in &matrix_params {
+            let upper = orig_dim.to_ascii_uppercase().replace('-', "_");
+            merged_env.entry(upper).or_insert_with(|| {
+                EnvValue::Expression(format!("{{{{inputs.parameters.{}}}}}", param_name))
+            });
+        }
+
+        let mut script_lines: Vec<String> = Vec::new();
+        for cmd in &ir.default_before_script {
+            let tr = translate_shell_command(cmd, ir.source_platform, Platform::ArgoWorkflows);
+            script_lines.push(tr.value);
+        }
+
+        for (s_idx, step) in job.steps.iter().enumerate() {
+            let step_path = format!("jobs.{}.steps[{}]", job.id, s_idx);
+            for (k, v) in &step.env {
+                merged_env.insert(k.clone(), v.clone());
+            }
+            match &step.kind {
+                StepKind::Checkout { .. } => {
+                    script_lines.push(
+                        "# Source checkout: configure Argo inputs.artifacts.git or git-clone step"
+                            .to_string(),
+                    );
+                }
+                StepKind::Run { commands, .. } => {
+                    if let Some(ref sname) = step.name {
+                        script_lines.push(format!("# Step: {}", sname));
+                    }
+                    for cmd in commands {
+                        let sub = substitute_matrix_params_argo(cmd, job);
+                        let tr = translate_shell_command(
+                            &sub,
+                            ir.source_platform,
+                            Platform::ArgoWorkflows,
+                        );
+                        if tr.partial {
+                            if let Some(reason) = tr.reason {
+                                diags.push(make_expr_diagnostic(
+                                    &reason,
+                                    step_path.clone(),
+                                    step.source_line,
+                                ));
+                            }
+                        }
+                        script_lines.push(tr.value);
+                    }
+                }
+                StepKind::Cache(cfg) => {
+                    script_lines.push(format!(
+                        "# Cache '{}': mount PVC or Argo artifact cache for {}",
+                        cfg.key,
+                        cfg.paths.join(", ")
+                    ));
+                }
+                StepKind::ArtifactUpload(art) => {
+                    script_lines.push(format!(
+                        "# Output artifact '{}' exported from {}",
+                        art.name,
+                        art.paths.join(", ")
+                    ));
+                }
+                StepKind::ArtifactDownload(dl) => {
+                    script_lines.push(format!(
+                        "# Input artifact '{}' available at {}",
+                        dl.name.as_deref().unwrap_or("artifact"),
+                        dl.path.as_deref().unwrap_or("/tmp/artifacts")
+                    ));
+                }
+                StepKind::Action {
+                    reference, with, ..
+                } => {
+                    for (k, v) in with {
+                        merged_env.insert(
+                            format!("INPUT_{}", k.to_ascii_uppercase().replace('-', "_")),
+                            v.clone(),
+                        );
+                    }
+                    script_lines.push(format!(
+                        "echo \"TODO: replace Action '{}' with container step or Argo template\"",
+                        reference
+                    ));
+                }
+                StepKind::Plugin { image, settings } => {
+                    for (k, v) in settings {
+                        merged_env.insert(
+                            format!("PLUGIN_{}", k.to_ascii_uppercase().replace('-', "_")),
+                            v.clone(),
+                        );
+                    }
+                    script_lines.push(format!(
+                        "echo \"TODO: replace plugin '{}' with Argo container template\"",
+                        image
+                    ));
+                }
+            }
+        }
+
+        let job_image = job
+            .container_image
+            .as_deref()
+            .or_else(|| job.steps.iter().find_map(|s| s.image.as_deref()))
+            .unwrap_or(default_image);
+
+        out.push_str("      script:\n");
+        out.push_str(&format!("        image: {}\n", yaml_quote(job_image)));
+        out.push_str("        command: [sh]\n");
+        emit_argo_env_list(
+            &mut out,
+            8,
+            &merged_env,
+            ir.source_platform,
+            &mut diags,
+            &format!("jobs.{}.env", job.id),
+            job.source_line,
+        );
+        out.push_str("        source: |\n");
+        out.push_str("          set -eu\n");
+        if script_lines.is_empty() {
+            out.push_str("          echo \"noop\"\n");
+        } else {
+            for line in &script_lines {
+                for sub in line.split('\n') {
+                    if sub.trim().is_empty() {
+                        out.push('\n');
+                    } else {
+                        out.push_str(&format!("          {}\n", sub));
+                    }
+                }
+            }
+        }
+    }
+
+    ExportOutput {
+        yaml: out,
+        diagnostics: diags,
+    }
+}

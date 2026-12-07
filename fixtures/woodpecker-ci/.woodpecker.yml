@@ -1,0 +1,57 @@
+when:
+  - event: push
+    branch:
+      - main
+      - develop
+  - event: pull_request
+  - event: deployment
+  - event: manual
+
+matrix:
+  NODE_VERSION:
+    - "20"
+    - "22"
+
+labels:
+  platform: linux/amd64
+
+services:
+  - name: redis
+    image: redis:7-alpine
+
+steps:
+  - name: install
+    image: "node:${NODE_VERSION}-alpine"
+    commands:
+      - npm ci
+
+  - name: test
+    image: "node:${NODE_VERSION}-alpine"
+    depends_on:
+      - install
+    environment:
+      REDIS_HOST: redis
+      CI: "true"
+    commands:
+      - npm test
+
+  - name: build
+    image: "node:${NODE_VERSION}-alpine"
+    depends_on:
+      - test
+    commands:
+      - npm run build
+
+  - name: deploy
+    image: alpine:3.20
+    depends_on:
+      - build
+    when:
+      - event:
+          - deployment
+          - manual
+    environment:
+      DEPLOY_KEY:
+        from_secret: deploy_key
+    commands:
+      - 'echo "Deploying ${CI_COMMIT_SHA}"'

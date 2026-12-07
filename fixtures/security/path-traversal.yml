@@ -1,0 +1,12 @@
+name: Path Traversal Sample Workflow
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Echo check
+        run: echo "Path traversal must be rejected via filename parameter"

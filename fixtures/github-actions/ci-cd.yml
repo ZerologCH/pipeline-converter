@@ -1,0 +1,101 @@
+name: ZeroLog CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: "1"
+  APP_ENV: ci
+
+jobs:
+  lint:
+    name: Lint and Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check formatting and clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace -- -D warnings
+
+  test:
+    name: Test Matrix
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        toolchain:
+          - "1.82"
+          - "1.83"
+    services:
+      postgres:
+        image: postgres:16-alpine
+        ports:
+          - "5432:5432"
+        env:
+          POSTGRES_DB: zerolog_test
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: "${{ secrets.POSTGRES_TEST_PASSWORD }}"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.toolchain }}-${{ github.sha }}
+          restore-keys: |
+            cargo-${{ matrix.toolchain }}-
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Upload test logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.toolchain }}
+          path: target/test-results/
+          retention-days: 14
+
+  deploy:
+    name: Deploy Production
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://app.example.ch
+    env:
+      DEPLOY_TOKEN: "${{ secrets.DEPLOY_TOKEN }}"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: test-logs-1.83
+          path: artifacts/
+      - name: Deploy release
+        run: echo "Deploying commit ${GITHUB_SHA} to production"

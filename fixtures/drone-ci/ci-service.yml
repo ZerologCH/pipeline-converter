@@ -1,0 +1,70 @@
+kind: pipeline
+type: docker
+name: go-service-ci
+
+platform:
+  os: linux
+  arch: amd64
+
+trigger:
+  branch:
+    - main
+    - develop
+  event:
+    - push
+    - pull_request
+
+services:
+  - name: postgres
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ci_user
+      POSTGRES_DB: ci_db
+      POSTGRES_PASSWORD:
+        from_secret: postgres_password
+  - name: redis
+    image: redis:7-alpine
+
+steps:
+  - name: lint
+    image: golangci/golangci-lint:v1.61-alpine
+    commands:
+      - golangci-lint run ./...
+
+  - name: test
+    image: golang:1.23-alpine
+    depends_on:
+      - lint
+    environment:
+      DATABASE_HOST: postgres
+      REDIS_HOST: redis
+      DATABASE_PASSWORD:
+        from_secret: postgres_password
+    commands:
+      - go test -v ./...
+
+  - name: build
+    image: golang:1.23-alpine
+    depends_on:
+      - test
+    commands:
+      - mkdir -p dist
+      - go build -o dist/service ./cmd/service
+
+  - name: publish-image
+    image: plugins/docker
+    depends_on:
+      - build
+    settings:
+      repo: registry.example.internal/apps/service
+      tags:
+        - latest
+      username:
+        from_secret: docker_username
+      password:
+        from_secret: docker_password
+    when:
+      branch:
+        - main
+      event:
+        - push

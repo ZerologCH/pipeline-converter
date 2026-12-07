@@ -1,0 +1,79 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: app-ci-cd-
+spec:
+  entrypoint: main
+  arguments:
+    parameters:
+      - name: branch
+        value: main
+      - name: revision
+        value: HEAD
+  templates:
+    - name: main
+      dag:
+        tasks:
+          - name: lint
+            template: lint
+          - name: test
+            dependencies:
+              - lint
+            template: test
+          - name: approve-deploy
+            dependencies:
+              - test
+            template: approval-gate
+          - name: deploy
+            dependencies:
+              - approve-deploy
+            template: deploy
+    - name: approval-gate
+      suspend: {}
+    - name: lint
+      script:
+        image: node:20-alpine
+        command: [sh]
+        source: |
+          npm ci
+          npm run lint
+    - name: test
+      sidecars:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - name: POSTGRES_DB
+              value: app_test
+            - name: POSTGRES_USER
+              value: ci
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: workflow-secrets
+                  key: POSTGRES_TEST_PASSWORD
+      script:
+        image: node:20-alpine
+        command: [sh]
+        env:
+          - name: NODE_ENV
+            value: test
+        source: |
+          echo "Testing commit {{workflow.parameters.revision}} on branch {{workflow.parameters.branch}}"
+          npm ci
+          npm test
+      outputs:
+        artifacts:
+          - name: coverage
+            path: /work/coverage
+    - name: deploy
+      script:
+        image: node:20-alpine
+        command: [sh]
+        env:
+          - name: DEPLOY_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: workflow-secrets
+                key: DEPLOY_TOKEN
+        source: |
+          ./scripts/deploy.sh --token "$DEPLOY_TOKEN" --commit "{{workflow.parameters.revision}}"

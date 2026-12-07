@@ -1,0 +1,77 @@
+@import '@fontsource/inter/latin-400.css';
+@import '@fontsource/inter/latin-500.css';
+@import '@fontsource/inter/latin-600.css';
+@import '@fontsource/inter/latin-700.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #FFFFFF;
+  --card: #FAFAFA;
+  --input: #FFFFFF;
+  --border: #E4E4E7;
+  --fg: #09090B;
+  --muted-fg: #71717A;
+  --accent: #633BFF;
+  --accent-hover: #532BE8;
+  --hover: #F4F4F5;
+  color-scheme: light;
+}
+
+html.dark {
+  --bg: #0D0D10;
+  --card: #141417;
+  --input: #111114;
+  --border: #303036;
+  --fg: #FAFAFA;
+  --muted-fg: #A1A1AA;
+  --accent: #633BFF;
+  --accent-hover: #734FFF;
+  --hover: #202024;
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-fg);
+}
+
+@keyframes zl-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.zl-progress-bar {
+  width: 35%;
+  animation: zl-progress-slide 1.25s ease-in-out infinite;
+}

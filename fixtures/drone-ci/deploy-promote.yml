@@ -1,0 +1,49 @@
+kind: pipeline
+type: docker
+name: production-promote
+
+platform:
+  os: linux
+  arch: amd64
+
+trigger:
+  event:
+    - promote
+  target:
+    - production
+
+steps:
+  - name: preflight-check
+    image: alpine:3.20
+    commands:
+      - echo "Verifying target ${DRONE_DEPLOY_TO} for ${DRONE_COMMIT_SHA}"
+
+  - name: deploy-production
+    image: alpine:3.20
+    depends_on:
+      - preflight-check
+    environment:
+      DEPLOY_TOKEN:
+        from_secret: deploy_token
+      RELEASE_TAG: "${DRONE_TAG}"
+    when:
+      event:
+        - promote
+      target:
+        - production
+    commands:
+      - echo "Promoting build ${DRONE_BUILD_NUMBER} to production"
+
+  - name: notify-status
+    image: plugins/webhook
+    depends_on:
+      - deploy-production
+    failure: ignore
+    settings:
+      urls: https://hooks.example.internal/deployments
+      secret:
+        from_secret: notify_webhook_secret
+    when:
+      status:
+        - success
+        - failure

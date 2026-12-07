@@ -1,0 +1,15 @@
+[package]
+name = "pipeline-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroLog CI/CD Pipeline Converter offline CLI (zl-pipeline-convert)"
+
+[[bin]]
+name = "zl-pipeline-convert"
+path = "src/main.rs"
+
+[dependencies]
+pipeline-core = { path = "../pipeline-core" }
+clap.workspace = true
+serde_json.workspace = true

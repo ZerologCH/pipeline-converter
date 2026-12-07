@@ -1,0 +1,70 @@
+image: node:20-alpine
+
+options:
+  max-time: 30
+
+definitions:
+  services:
+    postgres:
+      image: postgres:16-alpine
+      variables:
+        POSTGRES_DB: app_test
+        POSTGRES_USER: ci
+        POSTGRES_PASSWORD: $POSTGRES_PASSWORD
+  caches:
+    npm: ~/.npm
+
+pipelines:
+  default:
+    - parallel:
+        - step:
+            name: Lint
+            caches:
+              - npm
+            script:
+              - npm ci
+              - npm run lint
+        - step:
+            name: Unit Tests
+            caches:
+              - npm
+            services:
+              - postgres
+            script:
+              - echo "Testing commit $BITBUCKET_COMMIT on branch $BITBUCKET_BRANCH"
+              - npm ci
+              - npm test
+            artifacts:
+              - coverage/**
+    - step:
+        name: Build Bundle
+        caches:
+          - npm
+        script:
+          - npm run build
+        artifacts:
+          - dist/**
+    - step:
+        name: Deploy Production
+        deployment: production
+        trigger: manual
+        oidc: true
+        script:
+          - ./scripts/deploy.sh --token "$DEPLOY_TOKEN" --commit "$BITBUCKET_COMMIT"
+        after-script:
+          - echo "Deployment step finished"
+  branches:
+    main:
+      - step:
+          name: Verify Main
+          script:
+            - npm ci
+            - npm run build
+  pull-requests:
+    "**":
+      - step:
+          name: Pull Request Check
+          script:
+            - npm ci
+            - npm run lint
+            - npm test

@@ -1,0 +1,11 @@
+# Build & dependency outputs (reproducible via cargo, wasm-pack, npm)
+/target/
+**/node_modules/
+/web/dist/
+/web/src/wasm-pkg/
+*.tsbuildinfo
+.DS_Store
+
+# Override repo-root `data/` ignore so static frontend catalog files are tracked
+!/web/src/data/
+!/web/src/data/**

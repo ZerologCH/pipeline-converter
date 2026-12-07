@@ -1,0 +1,560 @@
+use indexmap::IndexMap;
+use std::collections::{HashMap, HashSet};
+
+use crate::exporters::{yaml_quote, ExportOutput};
+use crate::expressions::{
+    make_expr_diagnostic, translate_inline_expressions, translate_shell_command,
+};
+use crate::ir::{EnvValue, Job, PipelineIr, StepKind, Trigger};
+use crate::model::{ConvertOptions, Diagnostic, FeatureStatus, Platform, Severity};
+use crate::secrets::canonical_secret_name;
+
+/// Sanitize a string to a valid Kubernetes DNS label (`[a-z0-9-]`, max 63 chars).
+pub fn sanitize_dns_label(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(63));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn allocate_dns_name(raw: &str, fallback: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_dns_label(raw, fallback);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut counter = 2usize;
+    loop {
+        let suffix = format!("-{}", counter);
+        let max_base = 63usize.saturating_sub(suffix.len());
+        let trimmed_base = base[..base.len().min(max_base)].trim_end_matches('-');
+        let candidate = format!("{}{}", trimmed_base, suffix);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn emit_k8s_env_list(
+    out: &mut String,
+    indent: usize,
+    env: &IndexMap<String, EnvValue>,
+    source: Platform,
+    diags: &mut Vec<Diagnostic>,
+    path_prefix: &str,
+    line: Option<usize>,
+) {
+    if env.is_empty() {
+        return;
+    }
+    let pad = " ".repeat(indent);
+    out.push_str(&format!("{}env:\n", pad));
+    for (k, v) in env {
+        out.push_str(&format!("{}  - name: {}\n", pad, yaml_quote(k)));
+        match v {
+            EnvValue::SecretRef(sec) => {
+                let canon = canonical_secret_name(sec);
+                out.push_str(&format!("{}    valueFrom:\n", pad));
+                out.push_str(&format!("{}      secretKeyRef:\n", pad));
+                out.push_str(&format!("{}        name: pipeline-secrets\n", pad));
+                out.push_str(&format!("{}        key: {}\n", pad, yaml_quote(&canon)));
+            }
+            EnvValue::Expression(expr) | EnvValue::Literal(expr) => {
+                let tr = translate_inline_expressions(expr, source, Platform::Tekton);
+                if tr.partial {
+                    if let Some(reason) = tr.reason {
+                        diags.push(make_expr_diagnostic(
+                            &reason,
+                            format!("{}.{}", path_prefix, k),
+                            line,
+                        ));
+                    }
+                }
+                out.push_str(&format!("{}    value: {}\n", pad, yaml_quote(&tr.value)));
+            }
+        }
+    }
+}
+
+fn substitute_matrix_params_tekton(cmd: &str, job: &Job) -> String {
+    let Some(ref mat) = job.matrix else {
+        return cmd.to_string();
+    };
+    let mut out = cmd.to_string();
+    for dim in mat.dimensions.keys() {
+        let param_name = sanitize_dns_label(dim, "param");
+        let tkn_expr = format!("$(params.{})", param_name);
+        let upper = dim.to_ascii_uppercase().replace('-', "_");
+        for pat in [
+            format!("${{{{ matrix.{} }}}}", dim),
+            format!("${{{{matrix.{}}}}}", dim),
+            format!("<< parameters.{} >>", dim),
+            format!("${{{}}}", upper),
+        ] {
+            if out.contains(&pat) {
+                out = out.replace(&pat, &tkn_expr);
+            }
+        }
+    }
+    out
+}
+
+fn emit_script_block(out: &mut String, indent: usize, commands: &[String]) {
+    let pad = " ".repeat(indent);
+    let body_pad = " ".repeat(indent + 2);
+    out.push_str(&format!("{}script: |\n", pad));
+    out.push_str(&format!("{}#!/usr/bin/env sh\n", body_pad));
+    out.push_str(&format!("{}set -eu\n", body_pad));
+    if commands.is_empty() {
+        out.push_str(&format!("{}echo \"noop\"\n", body_pad));
+        return;
+    }
+    for cmd in commands {
+        for sub in cmd.split('\n') {
+            if sub.trim().is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(&format!("{}{}\n", body_pad, sub));
+            }
+        }
+    }
+}
+
+pub fn export(ir: &PipelineIr, options: &ConvertOptions) -> ExportOutput {
+    let mut out = String::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
+
+    if options.annotate_yaml {
+        out.push_str("# Generated by ZeroLog Pipeline Converter (local-only, zero telemetry)\n");
+        out.push_str(&format!(
+            "# Source: {} -> Target: Tekton Pipelines (tekton.dev/v1 Pipeline)\n",
+            ir.source_platform.display_name()
+        ));
+        if !ir.secrets_referenced.is_empty() {
+            let names: Vec<&str> = ir.secrets_referenced.iter().map(|s| s.as_str()).collect();
+            out.push_str(&format!(
+                "# Provision Kubernetes Secret 'pipeline-secrets' containing keys: {}\n",
+                names.join(", ")
+            ));
+        }
+    }
+
+    // Emit explicit info diagnostic about Tekton Triggers when source defines event triggers
+    let has_event_triggers = ir.triggers.iter().any(|t| {
+        matches!(
+            t,
+            Trigger::Push { .. }
+                | Trigger::PullRequest { .. }
+                | Trigger::Schedule { .. }
+                | Trigger::Tag { .. }
+        )
+    });
+    if has_event_triggers && ir.source_platform != Platform::Tekton {
+        diags.push(Diagnostic {
+            code: "PL-TEKTON-TRIGGERS".to_string(),
+            severity: Severity::Info,
+            status: FeatureStatus::EquivalentWithConditions,
+            feature: "triggers".to_string(),
+            source_line: Some(1),
+            source_path: "triggers".to_string(),
+            message_en: "Tekton Pipelines CRDs do not embed Git/cron triggers directly; configure Tekton Triggers (EventListener, TriggerBinding, TriggerTemplate) separately.".to_string(),
+            message_de: "Tekton-Pipelines-CRDs betten Git- oder Cron-Trigger nicht direkt ein; konfigurieren Sie Tekton Triggers (EventListener, TriggerBinding, TriggerTemplate) separat.".to_string(),
+            manual_step_en: "Create a Tekton EventListener + TriggerTemplate (or Kubernetes CronJob) to instantiate PipelineRuns for this Pipeline.".to_string(),
+            manual_step_de: "Erstellen Sie einen Tekton EventListener mit TriggerTemplate (oder einen Kubernetes CronJob), um PipelineRuns fuer diese Pipeline auszuloesen.".to_string(),
+        });
+    }
+
+    let pipeline_name = ir
+        .name
+        .as_deref()
+        .map(|n| sanitize_dns_label(n, "converted-pipeline"))
+        .unwrap_or_else(|| "converted-pipeline".to_string());
+
+    out.push_str("apiVersion: tekton.dev/v1\n");
+    out.push_str("kind: Pipeline\n");
+    out.push_str("metadata:\n");
+    out.push_str(&format!("  name: {}\n", yaml_quote(&pipeline_name)));
+    out.push_str("spec:\n");
+    out.push_str("  params:\n");
+    out.push_str("    - name: git-branch\n");
+    out.push_str("      type: string\n");
+    out.push_str("      default: main\n");
+    out.push_str("    - name: git-revision\n");
+    out.push_str("      type: string\n");
+    out.push_str("      default: HEAD\n");
+    out.push_str("  workspaces:\n");
+    out.push_str("    - name: shared-workspace\n");
+    out.push_str("  tasks:\n");
+
+    let mut used_task_names: HashSet<String> = HashSet::new();
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    for job in &ir.jobs {
+        let dns = allocate_dns_name(&job.id, "task", &mut used_task_names);
+        id_map.insert(job.id.clone(), dns);
+    }
+
+    let default_image = ir
+        .default_image
+        .as_deref()
+        .unwrap_or_else(|| options.resolved_image());
+
+    for job in &ir.jobs {
+        let tname = id_map
+            .get(&job.id)
+            .cloned()
+            .unwrap_or_else(|| sanitize_dns_label(&job.id, "task"));
+        out.push_str(&format!("    - name: {}\n", yaml_quote(&tname)));
+
+        let mapped_needs: Vec<String> = job
+            .needs
+            .iter()
+            .filter_map(|n| id_map.get(n).cloned())
+            .collect();
+        if !mapped_needs.is_empty() {
+            out.push_str("      runAfter:\n");
+            for dep in &mapped_needs {
+                out.push_str(&format!("        - {}\n", yaml_quote(dep)));
+            }
+        }
+
+        // Matrix dimensions -> Tekton v1 native matrix.params
+        let mut matrix_param_names: Vec<(String, String)> = Vec::new();
+        if let Some(ref mat) = job.matrix {
+            if !mat.dimensions.is_empty() {
+                out.push_str("      matrix:\n");
+                out.push_str("        params:\n");
+                for (dim, vals) in &mat.dimensions {
+                    let pname = sanitize_dns_label(dim, "param");
+                    matrix_param_names.push((dim.clone(), pname.clone()));
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&pname)));
+                    out.push_str("            value:\n");
+                    for v in vals {
+                        out.push_str(&format!("              - {}\n", yaml_quote(v)));
+                    }
+                }
+                if !mat.exclude.is_empty() || !mat.include.is_empty() {
+                    diags.push(Diagnostic {
+                        code: "PL-FEAT-MATRIX-PARTIAL".to_string(),
+                        severity: Severity::Warning,
+                        status: FeatureStatus::Partial,
+                        feature: "matrix".to_string(),
+                        source_line: job.source_line,
+                        source_path: format!("jobs.{}.matrix", job.id),
+                        message_en: format!(
+                            "Tekton matrix on task '{}' mapped primary dimensions, but matrix 'include'/'exclude' rules require manual Tekton matrix.include adjustment.",
+                            tname
+                        ),
+                        message_de: format!(
+                            "Die Tekton-Matrix fuer Task '{}' hat die Hauptdimensionen uebernommen, aber 'include'/'exclude'-Regeln erfordern eine manuelle Anpassung.",
+                            tname
+                        ),
+                        manual_step_en: "Review Tekton v1 matrix.include entries or split excluded combinations into separate PipelineTasks.".to_string(),
+                        manual_step_de: "Pruefen Sie Tekton-v1-matrix.include-Eintraege oder trennen Sie ausgeschlossene Kombinationen in eigene PipelineTasks auf.".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(t_min) = job.timeout_minutes {
+            out.push_str(&format!("      timeout: \"{}m\"\n", t_min));
+        }
+
+        out.push_str("      workspaces:\n");
+        out.push_str("        - name: source\n");
+        out.push_str("          workspace: shared-workspace\n");
+
+        out.push_str("      taskSpec:\n");
+        if !matrix_param_names.is_empty() {
+            out.push_str("        params:\n");
+            for (_, pname) in &matrix_param_names {
+                out.push_str(&format!("          - name: {}\n", yaml_quote(pname)));
+                out.push_str("            type: string\n");
+            }
+        }
+        out.push_str("        workspaces:\n");
+        out.push_str("          - name: source\n");
+
+        // Sidecars from default_services + job.services
+        let mut all_services = ir.default_services.clone();
+        for svc in &job.services {
+            if !all_services.iter().any(|s| s.name == svc.name) {
+                all_services.push(svc.clone());
+            }
+        }
+        if !all_services.is_empty() {
+            let mut used_sc: HashSet<String> = HashSet::new();
+            out.push_str("        sidecars:\n");
+            for svc in &all_services {
+                let sc_name = allocate_dns_name(&svc.name, "sidecar", &mut used_sc);
+                out.push_str(&format!("          - name: {}\n", yaml_quote(&sc_name)));
+                out.push_str(&format!("            image: {}\n", yaml_quote(&svc.image)));
+                if !svc.env.is_empty() {
+                    emit_k8s_env_list(
+                        &mut out,
+                        12,
+                        &svc.env,
+                        ir.source_platform,
+                        &mut diags,
+                        &format!("jobs.{}.services.{}.env", job.id, svc.name),
+                        job.source_line,
+                    );
+                }
+            }
+        }
+
+        // Steps
+        let job_image = job.container_image.as_deref().unwrap_or(default_image);
+        let mut base_env: IndexMap<String, EnvValue> = ir.env.clone();
+        for (k, v) in &job.env {
+            base_env.insert(k.clone(), v.clone());
+        }
+        for (dim, pname) in &matrix_param_names {
+            let upper = dim.to_ascii_uppercase().replace('-', "_");
+            base_env
+                .entry(upper)
+                .or_insert_with(|| EnvValue::Expression(format!("$(params.{})", pname)));
+        }
+
+        out.push_str("        steps:\n");
+        let mut used_step_names: HashSet<String> = HashSet::new();
+        let mut emitted_any_step = false;
+
+        if !ir.default_before_script.is_empty() {
+            let sname = allocate_dns_name("before-script", "step", &mut used_step_names);
+            let cmds: Vec<String> = ir
+                .default_before_script
+                .iter()
+                .map(|c| translate_shell_command(c, ir.source_platform, Platform::Tekton).value)
+                .collect();
+            out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+            out.push_str(&format!("            image: {}\n", yaml_quote(job_image)));
+            out.push_str("            workingDir: $(workspaces.source.path)\n");
+            emit_k8s_env_list(
+                &mut out,
+                12,
+                &base_env,
+                ir.source_platform,
+                &mut diags,
+                &format!("jobs.{}.env", job.id),
+                job.source_line,
+            );
+            emit_script_block(&mut out, 12, &cmds);
+            emitted_any_step = true;
+        }
+
+        for (s_idx, step) in job.steps.iter().enumerate() {
+            let step_path = format!("jobs.{}.steps[{}]", job.id, s_idx);
+            let step_img = step.image.as_deref().unwrap_or(job_image);
+            let raw_name = step
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("step-{}", s_idx + 1));
+            let sname = allocate_dns_name(&raw_name, "step", &mut used_step_names);
+
+            let mut step_env = base_env.clone();
+            for (k, v) in &step.env {
+                step_env.insert(k.clone(), v.clone());
+            }
+
+            match &step.kind {
+                StepKind::Checkout { .. } => {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str("            image: alpine/git:2.47.2\n");
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[
+                            "echo \"Source checkout expected via shared-workspace (git-clone Tekton Task)\""
+                                .to_string(),
+                        ],
+                    );
+                    emitted_any_step = true;
+                }
+                StepKind::Run { commands, .. } => {
+                    let mut cmds = Vec::new();
+                    for cmd in commands {
+                        let sub = substitute_matrix_params_tekton(cmd, job);
+                        let tr =
+                            translate_shell_command(&sub, ir.source_platform, Platform::Tekton);
+                        if tr.partial {
+                            if let Some(reason) = tr.reason {
+                                diags.push(make_expr_diagnostic(
+                                    &reason,
+                                    step_path.clone(),
+                                    step.source_line,
+                                ));
+                            }
+                        }
+                        cmds.push(tr.value);
+                    }
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    if let Some(ref wd) = step.working_directory {
+                        out.push_str(&format!("            workingDir: {}\n", yaml_quote(wd)));
+                    } else {
+                        out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    }
+                    if step.continue_on_error || job.continue_on_error {
+                        out.push_str("            onError: continue\n");
+                    }
+                    emit_k8s_env_list(
+                        &mut out,
+                        12,
+                        &step_env,
+                        ir.source_platform,
+                        &mut diags,
+                        &format!("{}.env", step_path),
+                        step.source_line,
+                    );
+                    emit_script_block(&mut out, 12, &cmds);
+                    emitted_any_step = true;
+                }
+                StepKind::Cache(cfg) => {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    let paths = if cfg.paths.is_empty() {
+                        "(workspace)".to_string()
+                    } else {
+                        cfg.paths.join(", ")
+                    };
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[format!(
+                            "echo \"Tekton cache '{}': mount a PVC workspace for {}\"",
+                            cfg.key, paths
+                        )],
+                    );
+                    emitted_any_step = true;
+                }
+                StepKind::ArtifactUpload(art) => {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[format!(
+                            "echo \"Persist artifact '{}' ({}) in $(workspaces.source.path)\"",
+                            art.name,
+                            art.paths.join(", ")
+                        )],
+                    );
+                    emitted_any_step = true;
+                }
+                StepKind::ArtifactDownload(dl) => {
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[format!(
+                            "echo \"Consume artifact '{}' from $(workspaces.source.path)\"",
+                            dl.name.as_deref().unwrap_or("workspace")
+                        )],
+                    );
+                    emitted_any_step = true;
+                }
+                StepKind::Action {
+                    reference, with, ..
+                } => {
+                    for (k, v) in with {
+                        step_env.insert(
+                            format!("INPUT_{}", k.to_ascii_uppercase().replace('-', "_")),
+                            v.clone(),
+                        );
+                    }
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    emit_k8s_env_list(
+                        &mut out,
+                        12,
+                        &step_env,
+                        ir.source_platform,
+                        &mut diags,
+                        &format!("{}.with", step_path),
+                        step.source_line,
+                    );
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[format!(
+                            "echo \"TODO: replace Action '{}' with Tekton Task or container step\"",
+                            reference
+                        )],
+                    );
+                    emitted_any_step = true;
+                }
+                StepKind::Plugin { image, settings } => {
+                    for (k, v) in settings {
+                        step_env.insert(
+                            format!("PLUGIN_{}", k.to_ascii_uppercase().replace('-', "_")),
+                            v.clone(),
+                        );
+                    }
+                    out.push_str(&format!("          - name: {}\n", yaml_quote(&sname)));
+                    out.push_str(&format!("            image: {}\n", yaml_quote(step_img)));
+                    out.push_str("            workingDir: $(workspaces.source.path)\n");
+                    emit_k8s_env_list(
+                        &mut out,
+                        12,
+                        &step_env,
+                        ir.source_platform,
+                        &mut diags,
+                        &format!("{}.settings", step_path),
+                        step.source_line,
+                    );
+                    emit_script_block(
+                        &mut out,
+                        12,
+                        &[format!(
+                            "echo \"TODO: replace plugin/task '{}' with Tekton Task or container image\"",
+                            image
+                        )],
+                    );
+                    emitted_any_step = true;
+                }
+            }
+        }
+
+        if !emitted_any_step {
+            out.push_str("          - name: run\n");
+            out.push_str(&format!("            image: {}\n", yaml_quote(job_image)));
+            emit_k8s_env_list(
+                &mut out,
+                12,
+                &base_env,
+                ir.source_platform,
+                &mut diags,
+                &format!("jobs.{}.env", job.id),
+                job.source_line,
+            );
+            emit_script_block(&mut out, 12, &["echo \"noop\"".to_string()]);
+        }
+    }
+
+    ExportOutput {
+        yaml: out,
+        diagnostics: diags,
+    }
+}

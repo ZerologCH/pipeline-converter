@@ -1,0 +1,74 @@
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: app-ci-cd
+spec:
+  params:
+    - name: git-branch
+      type: string
+      default: main
+    - name: git-revision
+      type: string
+      default: HEAD
+  workspaces:
+    - name: shared-workspace
+  tasks:
+    - name: lint
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      taskSpec:
+        steps:
+          - name: install-and-lint
+            image: node:20-alpine
+            script: |
+              npm ci
+              npm run lint
+    - name: test
+      runAfter:
+        - lint
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      taskSpec:
+        sidecars:
+          - name: postgres
+            image: postgres:16-alpine
+            env:
+              - name: POSTGRES_DB
+                value: app_test
+              - name: POSTGRES_USER
+                value: ci
+              - name: POSTGRES_PASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: pipeline-secrets
+                    key: POSTGRES_TEST_PASSWORD
+        steps:
+          - name: run-tests
+            image: node:20-alpine
+            env:
+              - name: NODE_ENV
+                value: test
+            script: |
+              echo "Testing commit $(params.git-revision) on branch $(params.git-branch)"
+              npm ci
+              npm test
+    - name: deploy
+      runAfter:
+        - test
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+      taskSpec:
+        steps:
+          - name: deploy-production
+            image: node:20-alpine
+            env:
+              - name: DEPLOY_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: pipeline-secrets
+                    key: DEPLOY_TOKEN
+            script: |
+              ./scripts/deploy.sh --token "$DEPLOY_TOKEN" --commit "$(params.git-revision)"

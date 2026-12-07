@@ -1,0 +1,14 @@
+[package]
+name = "pipeline-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZeroLog CI/CD Pipeline Converter core engine (IR v1, safe YAML parser, security analyzer, exporters)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+yaml-rust2.workspace = true

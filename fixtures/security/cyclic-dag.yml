@@ -1,0 +1,16 @@
+name: Cyclic DAG Negative Fixture
+
+on:
+  push: {}
+
+jobs:
+  alpha:
+    runs-on: ubuntu-latest
+    needs: beta
+    steps:
+      - run: echo "alpha"
+  beta:
+    runs-on: ubuntu-latest
+    needs: alpha
+    steps:
+      - run: echo "beta"

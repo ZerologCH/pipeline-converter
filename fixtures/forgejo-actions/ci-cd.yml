@@ -1,0 +1,64 @@
+name: Forgejo Rust Service CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build Service
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.82-bookworm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: forgejo-rust-${{ github.sha }}
+      - name: Compile release binary
+        run: cargo build --release
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-bin
+          path: target/release/
+          retention-days: 7
+
+  test:
+    name: Integration Tests
+    needs: build
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.82-bookworm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Run test suite
+        run: cargo test --workspace
+
+  release:
+    name: Publish Staging Release
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      REGISTRY_TOKEN: "${{ secrets.FORGEJO_REGISTRY_TOKEN }}"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Publish artifact
+        run: echo "Publishing release ${GITHUB_REF_NAME}"

@@ -1,0 +1,85 @@
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+default:
+  image: golang:1.22-alpine
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+
+include:
+  - local: /ci/security-scan.yml
+
+variables:
+  CGO_ENABLED: "0"
+  APP_NAME: zerolog-api
+
+.go_cache:
+  cache:
+    key: "go-mod-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .go/pkg/mod/
+    policy: pull-push
+
+lint:
+  stage: lint
+  script:
+    - gofmt -l .
+    - go vet ./...
+
+unit_test:
+  stage: test
+  extends: .go_cache
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+      variables:
+        POSTGRES_DB: testdb
+  parallel:
+    matrix:
+      - GO_VERSION:
+          - "1.22"
+          - "1.23"
+  image: "golang:${GO_VERSION}-alpine"
+  script:
+    - go test -v -coverprofile=coverage.out ./...
+  artifacts:
+    name: test-reports
+    paths:
+      - coverage.out
+    expire_in: "14 days"
+
+build_bin:
+  stage: build
+  needs:
+    - lint
+    - unit_test
+  script:
+    - mkdir -p dist
+    - go build -o dist/server ./cmd/server
+  artifacts:
+    name: server-binary
+    paths:
+      - dist/
+    expire_in: "7 days"
+
+deploy_prod:
+  stage: deploy
+  needs:
+    - build_bin
+  environment:
+    name: production
+    url: https://prod.example.ch
+  when: manual
+  resource_group: prod-deploy
+  timeout: 20m
+  variables:
+    API_TOKEN: "$PROD_DEPLOY_TOKEN"
+  script:
+    - echo "Deploying $CI_COMMIT_SHA to production"

@@ -1,0 +1,102 @@
+name: "ZeroLog Azure Pipelines CI/CD"
+
+trigger:
+  branches:
+    include:
+      - main
+      - release/*
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+resources:
+  containers:
+    - container: postgres
+      image: postgres:16-alpine
+      ports:
+        - "5432:5432"
+      env:
+        POSTGRES_DB: app_test
+        POSTGRES_USER: ci
+
+variables:
+  NODE_ENV: test
+  BUILD_ENV: ci
+
+stages:
+  - stage: verify
+    displayName: "Verify and Test"
+    jobs:
+      - job: lint
+        displayName: "Lint Source"
+        timeoutInMinutes: 15
+        steps:
+          - checkout: self
+            persistCredentials: false
+          - task: Cache@2
+            displayName: "Restore npm cache"
+            inputs:
+              key: 'npm | "$(Agent.OS)" | package-lock.json'
+              restoreKeys: |
+                npm | "$(Agent.OS)"
+              path: "$(Pipeline.Workspace)/.npm"
+          - bash: |
+              npm ci
+              npm run lint
+            displayName: "Run ESLint"
+
+      - job: test_matrix
+        displayName: "Test Matrix"
+        dependsOn: lint
+        services:
+          postgres: postgres
+        strategy:
+          maxParallel: 2
+          matrix:
+            node_20:
+              NODE_VERSION: "20"
+            node_22:
+              NODE_VERSION: "22"
+        steps:
+          - checkout: self
+            persistCredentials: false
+          - bash: |
+              echo "Testing on branch $(Build.SourceBranchName) commit $(Build.SourceVersion)"
+              npm ci
+              npm test
+            displayName: "Run test suite"
+          - task: PublishPipelineArtifact@1
+            displayName: "Upload test coverage"
+            inputs:
+              targetPath: "coverage"
+              artifact: "coverage-report"
+
+  - stage: deploy
+    displayName: "Deploy Production"
+    dependsOn: verify
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: deploy_prod
+        displayName: "Production Release"
+        environment: production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: false
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download coverage artifact"
+                  inputs:
+                    artifact: "coverage-report"
+                    path: "$(Pipeline.Workspace)/coverage"
+                - bash: |
+                    ./scripts/deploy.sh --env production
+                  displayName: "Run production deploy"
+                  env:
+                    DEPLOY_TOKEN: $(DEPLOY_TOKEN)

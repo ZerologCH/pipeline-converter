@@ -1,0 +1,21 @@
+stages:
+  - build
+  - deploy
+
+build:
+  stage: build
+  image: alpine:3.20
+  script:
+    - echo "Building release package"
+
+deploy_production:
+  stage: deploy
+  image: alpine:3.20
+  needs:
+    - build
+  environment:
+    name: production
+    url: https://prod.example.ch
+  when: manual
+  script:
+    - echo "Deploying to production after manual approval"
