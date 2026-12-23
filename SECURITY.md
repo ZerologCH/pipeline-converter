@@ -57,5 +57,5 @@ The static frontend is configured with strict HTTP response headers:
 If you discover a security issue (such as a secret-leak bypass, parser crash/OOM on crafted YAML, XSS in diagnostic rendering, or unexpected network egress):
 
 1. Do **not** include real production credentials or private customer pipelines in your report; use synthetic reproduction fixtures.
-2. Report privately via ZeroLog security channels listed at https://zerolog.ch/security or via GitHub private vulnerability reporting on the repository.
+2. Report privately with the [GitHub form for private reports](https://github.com/ZerologCH/pipeline-converter/security/advisories/new) or to the contact in https://zerolog.ch/.well-known/security.txt.
 3. Include: reproduction input, source/target platform pair, affected version (from `/status.json` or `zl-pipeline-convert --version`), and observed vs. expected behavior.
